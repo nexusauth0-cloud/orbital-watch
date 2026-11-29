@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+@theme {
+  --color-void: #04080b;
+  --color-surface: #091117;
+  --color-surface-2: #0d181f;
+  --color-surface-3: #12212a;
+  --color-line: #1c2d36;
+  --color-line-strong: #2b444f;
+  --color-accent: #55d6e6;
+  --color-signal: #74e2a6;
+  --color-warn: #e9be74;
+  --color-danger: #f27e8d;
+  --color-muted: #8098a5;
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", "SFMono-Regular", "JetBrains Mono", Consolas, monospace;
+}
+
+:root {
+  color-scheme: dark;
+}
+
+html {
+  background: var(--color-void);
+}
+
+body {
+  min-height: 100vh;
+  background:
+    radial-gradient(ellipse 90% 60% at 70% -10%, rgba(27, 88, 106, 0.16), transparent 70%),
+    var(--color-void);
+  color: #dce8ed;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: rgba(85, 214, 230, 0.25);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #22343d;
+  border-radius: 8px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #34515e;
+}
+
+@utility panel {
+  background: linear-gradient(180deg, rgba(13, 24, 31, 0.96), rgba(8, 16, 21, 0.96));
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+}
+
+@utility grid-noise {
+  background-image:
+    linear-gradient(rgba(85, 214, 230, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(85, 214, 230, 0.035) 1px, transparent 1px);
+  background-size: 44px 44px;
+}
+
+@utility eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+@utility num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes ow-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.ow-pulse {
+  animation: ow-pulse 2s ease-in-out infinite;
+}
+
+@keyframes ow-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.ow-spin {
+  animation: ow-spin 1s linear infinite;
+}
