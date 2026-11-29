@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { readSnapshot } from "@/lib/data/store";
+import { loadObjectDetail } from "@/lib/data/app-data";
 import { sampleTrajectory } from "@/lib/orbital/propagate";
 
 export const dynamic = "force-dynamic";
@@ -12,8 +12,10 @@ export async function GET(
   if (!/^\d{1,6}$/.test(id)) {
     return NextResponse.json({ error: "Invalid NORAD catalog number" }, { status: 400 });
   }
-  const snapshot = await readSnapshot();
-  const object = snapshot?.objects.find((item) => item.noradId === Number(id));
+
+  const { data, error } = await loadObjectDetail(Number(id));
+  if (error) return NextResponse.json({ error }, { status: 503 });
+  const { object, generatedAt } = data;
   if (!object) {
     return NextResponse.json({ error: "Object not found in synchronized catalogue" }, { status: 404 });
   }
@@ -30,5 +32,5 @@ export async function GET(
     }
   }
 
-  return NextResponse.json({ object, trajectory: path, syncedAt: snapshot?.generatedAt ?? null });
+  return NextResponse.json({ object, trajectory: path, syncedAt: generatedAt });
 }

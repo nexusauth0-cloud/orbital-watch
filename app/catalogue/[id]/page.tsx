@@ -5,7 +5,8 @@ import { Panel, PanelBody, PanelHeader } from "@/components/ui/panel";
 import { Badge, Metric } from "@/components/ui/primitives";
 import { CopyButton } from "@/components/ui/copy-button";
 import { OBJECT_COLORS, OBJECT_LABELS } from "@/components/dashboard/object-colors";
-import { readSnapshot } from "@/lib/data/store";
+import { loadObjectDetail } from "@/lib/data/app-data";
+import { DataError } from "@/components/ui/data-error";
 import { elementAgeDays } from "@/lib/orbital/elements";
 import { formatFixed, formatIso } from "@/lib/utils";
 
@@ -27,8 +28,19 @@ function Field({ label, value, mono = false }: { label: string; value: string | 
 export default async function ObjectDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   if (!/^\d{1,6}$/.test(id)) notFound();
-  const snapshot = await readSnapshot();
-  const object = snapshot?.objects.find((item) => item.noradId === Number(id));
+  const { data, error } = await loadObjectDetail(Number(id));
+  if (error) {
+    return (
+      <div className="space-y-4">
+        <div className="border-b border-line pb-4">
+          <div className="eyebrow mb-1.5">CATALOGUE / OBJECT DETAIL</div>
+          <h1 className="text-xl font-semibold tracking-tight text-slate-50">Object detail unavailable</h1>
+        </div>
+        <DataError message={error} />
+      </div>
+    );
+  }
+  const { object, generatedAt } = data;
   if (!object) notFound();
 
   const age = elementAgeDays(object.elements?.epoch ?? null, new Date());
@@ -118,7 +130,7 @@ export default async function ObjectDetailPage({ params }: { params: Promise<{ i
               <dl>
                 <Field label="Provider groups" value={object.sources.join(", ")} />
                 <Field label="Record updated" value={formatIso(object.updatedAt)} />
-                <Field label="Catalogue sync" value={snapshot ? formatIso(snapshot.generatedAt) : null} />
+                <Field label="Catalogue sync" value={generatedAt ? formatIso(generatedAt) : null} />
                 <Field label="Propagation input" value="SGP4 / OMM mean elements" />
               </dl>
               <p className="mt-3 border-t border-line pt-3 text-[10px] leading-relaxed text-muted">

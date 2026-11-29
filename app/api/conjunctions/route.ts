@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { loadPropagationObjects } from "@/lib/data/app-data";
 import { screenConjunctions } from "@/lib/data/conjunctions";
-import { readSnapshot } from "@/lib/data/store";
+import { getCatalogueRepository } from "@/lib/data/repositories";
 
 export const dynamic = "force-dynamic";
 
@@ -20,14 +21,34 @@ export async function GET(request: Request) {
       { status: 400 },
     );
   }
-  const snapshot = await readSnapshot();
-  if (!snapshot) {
-    return NextResponse.json({ error: "No synchronized catalogue available" }, { status: 503 });
-  }
   const time = parsed.data.time ? new Date(parsed.data.time) : new Date();
   if (Number.isNaN(time.getTime())) {
     return NextResponse.json({ error: "Invalid screening time" }, { status: 400 });
   }
-  const result = screenConjunctions(snapshot, time, parsed.data.threshold, parsed.data.limit);
-  return NextResponse.json({ ...result, time: time.toISOString(), syncedAt: snapshot.generatedAt });
+
+  try {
+    const [objects, state] = await Promise.all([
+      loadPropagationObjects(),
+      getCatalogueRepository().getCurrentState(),
+    ]);
+    if (objects.length === 0) {
+      return NextResponse.json({ error: "No synchronized catalogue available" }, { status: 503 });
+    }
+    const result = screenConjunctions(
+      {
+        version: 1,
+        generatedAt: state?.generatedAt ?? new Date(0).toISOString(),
+        objects,
+        providers: [],
+        publishedCatalogueCount: state?.publishedCatalogueCount ?? null,
+        changes: [],
+      },
+      time,
+      parsed.data.threshold,
+      parsed.data.limit,
+    );
+    return NextResponse.json({ ...result, time: time.toISOString(), syncedAt: state?.generatedAt ?? null });
+  } catch {
+    return NextResponse.json({ error: "Database unavailable" }, { status: 503 });
+  }
 }

@@ -1,4 +1,5 @@
 /** Server-side configuration. Never import this module from client components. */
+import { refreshHours } from "@/lib/env";
 
 export const CONFIG = {
   provider: {
@@ -8,11 +9,22 @@ export const CONFIG = {
     maxAttempts: 2,
     retryDelayMs: 1_500,
     /** CelesTrak rate-limits repeated downloads of unchanged GP groups; default to daily. */
-    refreshHours: Number(process.env.ORBITAL_WATCH_REFRESH_HOURS ?? 24),
+    get refreshHours() {
+      return refreshHours();
+    },
+    /** Bounded fan-out keeps a daily sync inside a serverless function budget. */
+    concurrency: 4,
   },
   /** Maximum number of NORAD IDs accepted by the batch propagation endpoint. */
   maxBatchIds: 600,
   maxPageSize: 100,
+  /** Globe views request bounded summaries rather than the full catalogue. */
+  globeSummaryLimit: 600,
+  trackerSummaryLimit: 4_000,
+  /** Upper bound for the whole-catalogue conjunction screen. */
+  conjunctionScreenLimit: 20_000,
+  /** Distributed sync lease; comfortably longer than the route's max duration. */
+  syncLeaseMs: 15 * 60_000,
 } as const;
 
 export const GP_GROUPS = [

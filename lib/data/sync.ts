@@ -1,99 +1,153 @@
-import { GP_GROUPS } from "@/lib/config";
+import { CONFIG, GP_GROUPS } from "@/lib/config";
+import { ProviderUnavailableError } from "@/lib/data/errors";
+import { hashOrbitalObject } from "@/lib/data/hash";
+import { normalizeCatalogue } from "@/lib/data/normalize";
+import { getCatalogueRepository } from "@/lib/data/repositories";
+import type { SyncBaseline, SyncBaselineObject } from "@/lib/data/repositories/types";
+import { withSyncLock } from "@/lib/data/sync-lock";
 import { fetchGpGroup, fetchSatcat, type SatcatRecord } from "@/lib/providers/celestrak-client";
 import type { GpRecord } from "@/lib/providers/schema";
-import { normalizeCatalogue } from "@/lib/data/normalize";
-import { appendHistory, readSnapshot, withSyncLock, writeSnapshot } from "@/lib/data/store";
-import type { CatalogChange, CatalogSnapshot, ProviderRun } from "@/lib/types";
+import type { CatalogChange, OrbitalObject, ProviderRun } from "@/lib/types";
 
 export interface SyncResult {
-  snapshot: CatalogSnapshot;
   startedAt: string;
+  generatedAt: string;
   durationMs: number;
+  objectCount: number;
   newObjects: number;
   updatedElements: number;
   failedGroups: string[];
+  providers: ProviderRun[];
+  status: "ok" | "degraded";
+  syncRunId: number;
+}
+
+interface ChangeComputation {
+  objectsToUpsert: OrbitalObject[];
+  removedNoradIds: number[];
+  changes: CatalogChange[];
+  newObjects: number;
+  updatedElements: number;
 }
 
 function friendlyError(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 200) : "Unknown error";
 }
 
+function appendChange(changes: CatalogChange[], change: CatalogChange): void {
+  if (changes.length < 500) changes.push(change);
+}
+
 function computeChanges(
-  before: CatalogSnapshot | null,
-  afterObjects: CatalogSnapshot["objects"],
+  baseline: SyncBaseline | null,
+  afterObjects: OrbitalObject[],
   at: string,
-): { changes: CatalogChange[]; newObjects: number; updatedElements: number } {
-  if (!before) return { changes: [], newObjects: 0, updatedElements: 0 };
-  const previous = new Map(before.objects.map((object) => [object.noradId, object]));
+): ChangeComputation {
+  // The first successful sync establishes a baseline and emits no difference events.
+  if (!baseline) {
+    return { objectsToUpsert: afterObjects, removedNoradIds: [], changes: [], newObjects: 0, updatedElements: 0 };
+  }
+
+  const previous = new Map<number, SyncBaselineObject>(
+    baseline.objects.map((object) => [object.noradId, object]),
+  );
   const currentIds = new Set(afterObjects.map((object) => object.noradId));
+  const objectsToUpsert: OrbitalObject[] = [];
+  const removedNoradIds: number[] = [];
   const changes: CatalogChange[] = [];
   let newObjects = 0;
   let updatedElements = 0;
+
   for (const object of afterObjects) {
     const prior = previous.get(object.noradId);
+    const hash = hashOrbitalObject(object);
+    const epochChanged = prior?.elementEpoch !== (object.elements?.epoch ?? null);
+    const setChanged = prior?.elementSetNo !== (object.elements?.elementSetNo ?? null);
+
     if (!prior) {
       newObjects++;
-      if (changes.length < 500) {
-        changes.push({
-          noradId: object.noradId,
-          name: object.name,
-          kind: "new",
-          at,
-          detail: "New NORAD identifier present in synchronized GP data",
-        });
-      }
+      objectsToUpsert.push(object);
+      appendChange(changes, {
+        noradId: object.noradId,
+        name: object.name,
+        kind: "new",
+        at,
+        detail: "New NORAD identifier present in synchronized GP data",
+      });
       continue;
     }
-    const epochChanged = prior.elements?.epoch !== object.elements?.epoch;
-    const setChanged = prior.elements?.elementSetNo !== object.elements?.elementSetNo;
+
+    if (prior.recordHash === hash) continue;
+
+    objectsToUpsert.push(object);
     if (epochChanged || setChanged) {
       updatedElements++;
-      if (changes.length < 500) {
-        changes.push({
-          noradId: object.noradId,
-          name: object.name,
-          kind: "elements-updated",
-          at,
-          detail: "A newer GP element epoch or element set was published",
-        });
-      }
+      appendChange(changes, {
+        noradId: object.noradId,
+        name: object.name,
+        kind: "elements-updated",
+        at,
+        detail: "A newer GP element epoch or element set was published",
+      });
     }
   }
-  for (const prior of before.objects) {
+
+  for (const prior of baseline.objects) {
     if (!currentIds.has(prior.noradId) && !prior.decayDate) {
-      if (changes.length < 500) {
-        changes.push({
-          noradId: prior.noradId,
-          name: prior.name,
-          kind: "decayed",
-          at,
-          detail: "Object no longer present in synchronized GP groups (not proof of decay)",
-        });
-      }
+      removedNoradIds.push(prior.noradId);
+      appendChange(changes, {
+        noradId: prior.noradId,
+        name: prior.name,
+        kind: "decayed",
+        at,
+        detail: "Object no longer present in synchronized GP groups (not proof of decay)",
+      });
     }
   }
-  return { changes, newObjects, updatedElements };
+
+  return { objectsToUpsert, removedNoradIds, changes, newObjects, updatedElements };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const index = cursor++;
+        if (index >= items.length) return;
+        results[index] = await worker(items[index], index);
+      }
+    }),
+  );
+  return results;
 }
 
 export async function synchronizeCatalogue(): Promise<SyncResult> {
   return withSyncLock(async () => {
     const startedAt = new Date().toISOString();
-    const before = await readSnapshot();
+    const repository = getCatalogueRepository();
+    const baseline = await repository.getSyncBaseline();
     const providers: ProviderRun[] = [];
     const gpEntries: Array<{ record: GpRecord; group: string; fetchedAt: string }> = [];
     let satcat: SatcatRecord[] | null = null;
 
     try {
-      const satcatResult = await fetchSatcat();
-      satcat = satcatResult.data;
+      const result = await fetchSatcat();
+      satcat = result.data;
       providers.push({
         name: "CelesTrak SATCAT",
-        status: satcatResult.error ? "stale" : "ok",
+        status: result.error ? "stale" : "ok",
         records: satcat.length,
-        fetchedAt: satcatResult.fetchedAt,
+        fetchedAt: result.fetchedAt,
         providerEpoch: null,
-        error: satcatResult.error,
-        cached: satcatResult.cached,
+        error: result.error,
+        cached: result.cached,
       });
     } catch (error) {
       providers.push({
@@ -107,7 +161,7 @@ export async function synchronizeCatalogue(): Promise<SyncResult> {
       });
     }
 
-    for (const group of GP_GROUPS) {
+    const gpResults = await mapWithConcurrency(GP_GROUPS, CONFIG.provider.concurrency, async (group) => {
       try {
         const result = await fetchGpGroup(group);
         for (const record of result.data.records) {
@@ -116,9 +170,9 @@ export async function synchronizeCatalogue(): Promise<SyncResult> {
         const epochs = result.data.records
           .map((record) => Date.parse(`${record.EPOCH}Z`))
           .filter((value) => Number.isFinite(value));
-        providers.push({
+        return {
           name: `CelesTrak GP · ${group}`,
-          status: result.error ? "stale" : "ok",
+          status: result.error ? ("stale" as const) : ("ok" as const),
           records: result.data.records.length,
           fetchedAt: result.fetchedAt,
           providerEpoch: epochs.length ? new Date(Math.max(...epochs)).toISOString() : null,
@@ -128,60 +182,75 @@ export async function synchronizeCatalogue(): Promise<SyncResult> {
               ? `${result.data.rejected} invalid records skipped`
               : null,
           cached: result.cached,
-        });
+        };
       } catch (error) {
-        providers.push({
+        return {
           name: `CelesTrak GP · ${group}`,
-          status: "failed",
+          status: "failed" as const,
           records: 0,
           fetchedAt: startedAt,
           providerEpoch: null,
           error: friendlyError(error),
           cached: false,
-        });
+        };
       }
-    }
+    });
+    providers.push(...gpResults);
 
+    const generatedAt = new Date().toISOString();
     if (gpEntries.length === 0) {
-      throw new Error(
+      await repository.recordDegradedRun({
+        startedAt,
+        generatedAt,
+        durationMs: Date.parse(generatedAt) - Date.parse(startedAt),
+        providers,
+        failedGroups: providers.filter((provider) => provider.status === "failed").map((provider) => provider.name),
+      });
+      throw new ProviderUnavailableError(
         "No orbital elements could be synchronized. All CelesTrak GP groups failed; the previous catalogue was preserved.",
       );
     }
 
-    const generatedAt = new Date().toISOString();
     const objects = normalizeCatalogue(gpEntries, satcat);
-    const { changes, newObjects, updatedElements } = computeChanges(before, objects, generatedAt);
+    const { objectsToUpsert, removedNoradIds, changes, newObjects, updatedElements } = computeChanges(
+      baseline,
+      objects,
+      generatedAt,
+    );
     const publishedCatalogueCount = satcat
       ? satcat.filter((record) => !record.DECAY_DATE).length
-      : before?.publishedCatalogueCount ?? null;
+      : (baseline?.publishedCatalogueCount ?? null);
+    const byType = objects.reduce<Record<string, number>>((accumulator, object) => {
+      accumulator[object.objectType] = (accumulator[object.objectType] ?? 0) + 1;
+      return accumulator;
+    }, {});
+    const failedGroups = providers.filter((provider) => provider.status === "failed").map((provider) => provider.name);
+    const status = providers.some((provider) => provider.status !== "ok") ? "degraded" : "ok";
+    const durationMs = Date.parse(generatedAt) - Date.parse(startedAt);
 
-    const snapshot: CatalogSnapshot = {
-      version: 1,
-      generatedAt,
-      objects,
-      providers,
-      publishedCatalogueCount,
-      changes: changes.slice(0, 500),
-    };
-
-    await writeSnapshot(snapshot);
-    await appendHistory({
-      at: generatedAt,
-      publishedCatalogueCount,
-      objectsWithElements: objects.length,
-      byType: objects.reduce<Record<string, number>>((acc, object) => {
-        acc[object.objectType] = (acc[object.objectType] ?? 0) + 1;
-        return acc;
-      }, {}),
-    });
+    const syncRunId = await repository.writeSnapshot(
+      {
+        generatedAt,
+        publishedCatalogueCount,
+        objectsToUpsert,
+        removedNoradIds,
+        providers,
+        changes,
+      },
+      { startedAt, durationMs, status, newObjects, updatedElements, failedGroups, byType },
+    );
 
     return {
-      snapshot,
       startedAt,
-      durationMs: Date.parse(generatedAt) - Date.parse(startedAt),
+      generatedAt,
+      durationMs,
+      objectCount: objects.length,
       newObjects,
       updatedElements,
-      failedGroups: providers.filter((provider) => provider.status === "failed").map((p) => p.name),
+      failedGroups,
+      providers,
+      status,
+      syncRunId,
     };
   });
 }

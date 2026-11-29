@@ -1,7 +1,6 @@
-import { promises as fs } from "node:fs";
 import https from "node:https";
-import path from "node:path";
 import { CONFIG, isValidGroup } from "@/lib/config";
+import { getProviderCacheRepository } from "@/lib/data/repositories";
 import { parseGpResponse, type GpRecord } from "@/lib/providers/schema";
 
 export interface FetchResult<T> {
@@ -45,19 +44,17 @@ export function buildCelesTrakUrl(pathname: string, params: Record<string, strin
   return url.toString();
 }
 
-async function readCache<T>(file: string): Promise<CacheEnvelope<T> | null> {
+async function readCache<T>(key: string): Promise<CacheEnvelope<T> | null> {
   try {
-    return JSON.parse(await fs.readFile(file, "utf8")) as CacheEnvelope<T>;
+    const entry = await getProviderCacheRepository().get<CacheEnvelope<T>>(key);
+    return entry ? entry.data : null;
   } catch {
     return null;
   }
 }
 
-async function writeCache<T>(file: string, payload: CacheEnvelope<T>): Promise<void> {
-  const temp = `${file}.${process.pid}.tmp`;
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(temp, JSON.stringify(payload), "utf8");
-  await fs.rename(temp, file);
+async function writeCache<T>(key: string, payload: CacheEnvelope<T>): Promise<void> {
+  await getProviderCacheRepository().set(key, payload, payload.fetchedAt);
 }
 
 function assertAllowedUrl(url: URL): void {
@@ -137,28 +134,20 @@ async function fetchWithRetry(url: string): Promise<string> {
   throw lastError;
 }
 
-function cacheDir(): string {
-  return path.join(process.cwd(), ".data", "provider-cache");
-}
-
 async function getResource<T>(
   key: string,
   url: string,
   parse: (text: string) => T,
 ): Promise<FetchResult<T>> {
-  const file = path.join(cacheDir(), `${key}.json`);
-  const cache = await readCache<T>(file);
+  const cache = await readCache<T>(key);
   const maxAgeMs = CONFIG.provider.refreshHours * 3_600_000;
   const fresh = cache && Date.now() - Date.parse(cache.fetchedAt) < maxAgeMs;
 
   if (fresh) return { data: cache.data, fetchedAt: cache.fetchedAt, cached: true, error: null };
 
+  let data: T;
   try {
-    const text = await fetchWithRetry(url);
-    const data = parse(text);
-    const fetchedAt = new Date().toISOString();
-    await writeCache(file, { fetchedAt, data });
-    return { data, fetchedAt, cached: false, error: null };
+    data = parse(await fetchWithRetry(url));
   } catch (error) {
     if (cache) {
       // Provider failure: serve the last successful payload, explicitly marked stale.
@@ -171,6 +160,14 @@ async function getResource<T>(
     }
     throw new Error(providerMessage(error));
   }
+
+  const fetchedAt = new Date().toISOString();
+  try {
+    await writeCache(key, { fetchedAt, data });
+  } catch {
+    // A cache write failure must not discard a successful provider response.
+  }
+  return { data, fetchedAt, cached: false, error: null };
 }
 
 export function fetchGpGroup(

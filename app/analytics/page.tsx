@@ -2,8 +2,9 @@ import type { Metadata } from "next";
 import { Panel, PanelBody, PanelHeader } from "@/components/ui/panel";
 import { Bar, Badge } from "@/components/ui/primitives";
 import { OBJECT_COLORS, OBJECT_LABELS } from "@/components/dashboard/object-colors";
-import { readHistory, readSnapshot } from "@/lib/data/store";
-import { ALTITUDE_BANDS, INCLINATION_BANDS, computeAnalytics, computeStats } from "@/lib/data/stats";
+import { loadAnalyticsData } from "@/lib/data/app-data";
+import { DataError } from "@/components/ui/data-error";
+import { ALTITUDE_BANDS, INCLINATION_BANDS } from "@/lib/data/stats";
 import { formatIso, formatNumber } from "@/lib/utils";
 import type { ObjectType } from "@/lib/types";
 
@@ -27,10 +28,8 @@ function Distribution({ items, max, color = "accent" }: { items: { label: string
 }
 
 export default async function AnalyticsPage() {
-  const snapshot = await readSnapshot();
-  const analytics = computeAnalytics(snapshot);
-  const stats = computeStats(snapshot);
-  const history = await readHistory();
+  const { data, error } = await loadAnalyticsData();
+  const { analytics, stats, history } = data;
   const maxOf = (items: { value: number }[]) => Math.max(1, ...items.map((item) => item.value));
 
   const trend = history.slice(-24);
@@ -53,6 +52,8 @@ export default async function AnalyticsPage() {
           mean elements; bands and boundaries are documented in Settings.
         </p>
       </div>
+
+      {error ? <DataError message={error} /> : null}
 
       <div className="grid gap-4 xl:grid-cols-2">
         <Panel>

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { CONFIG } from "@/lib/config";
-import { readSnapshot } from "@/lib/data/store";
+import { loadPositionObjects } from "@/lib/data/app-data";
 import { tryPropagate } from "@/lib/orbital/propagate";
 import type { BatchPositionResult } from "@/lib/types";
 
@@ -27,12 +27,14 @@ export async function POST(request: Request) {
     );
   }
 
-  const snapshot = await readSnapshot();
-  if (!snapshot) {
-    return NextResponse.json({ error: "No synchronized catalogue available" }, { status: 503 });
+  let objects;
+  try {
+    objects = await loadPositionObjects([...new Set(parsed.data.ids)]);
+  } catch {
+    return NextResponse.json({ error: "Database unavailable" }, { status: 503 });
   }
   const time = new Date(parsed.data.time ?? new Date().toISOString());
-  const byId = new Map(snapshot.objects.map((object) => [object.noradId, object]));
+  const byId = new Map(objects.map((object) => [object.noradId, object]));
   const result: BatchPositionResult = { time: time.toISOString(), positions: [], errors: [], computed: 0 };
 
   for (const id of new Set(parsed.data.ids)) {

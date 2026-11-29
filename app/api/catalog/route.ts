@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { catalogQuerySchema, queryCatalog } from "@/lib/data/queries";
-import { readSnapshot } from "@/lib/data/store";
+import { catalogQuerySchema } from "@/lib/data/queries";
+import { getCatalogueRepository } from "@/lib/data/repositories";
 
 export const dynamic = "force-dynamic";
 
@@ -9,20 +9,19 @@ export async function GET(request: Request) {
   const parsed = catalogQuerySchema.safeParse(Object.fromEntries(url.searchParams.entries()));
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Invalid catalogue query", details: parsed.error.issues.map((i) => i.message) },
+      { error: "Invalid catalogue query", details: parsed.error.issues.map((issue) => issue.message) },
       { status: 400 },
     );
   }
-  const snapshot = await readSnapshot();
-  if (!snapshot) {
-    return NextResponse.json({
-      items: [],
-      total: 0,
-      page: parsed.data.page,
-      limit: parsed.data.limit,
-      syncedAt: null,
-    });
+
+  try {
+    const repository = getCatalogueRepository();
+    const [result, state] = await Promise.all([
+      repository.queryCatalog(parsed.data),
+      repository.getCurrentState(),
+    ]);
+    return NextResponse.json({ ...result, syncedAt: state?.generatedAt ?? null });
+  } catch {
+    return NextResponse.json({ error: "Database unavailable" }, { status: 503 });
   }
-  const result = queryCatalog(snapshot, parsed.data);
-  return NextResponse.json({ ...result, syncedAt: snapshot.generatedAt });
 }

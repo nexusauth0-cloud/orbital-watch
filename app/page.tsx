@@ -3,36 +3,19 @@ import { Activity, Database, Radio, ShieldAlert } from "lucide-react";
 import { Panel, PanelBody, PanelHeader } from "@/components/ui/panel";
 import { Badge, Bar, EmptyState, Metric } from "@/components/ui/primitives";
 import { SyncButton } from "@/components/dashboard/sync-button";
-import { OverviewGlobe, type GlobeObjectSummary } from "@/components/dashboard/overview-globe";
+import { OverviewGlobe } from "@/components/dashboard/overview-globe";
 import { OBJECT_COLORS, OBJECT_LABELS } from "@/components/dashboard/object-colors";
-import { readHistory, readSnapshot } from "@/lib/data/store";
-import { computeAnalytics, computeStats } from "@/lib/data/stats";
+import { loadOverviewData } from "@/lib/data/app-data";
+import { DataError } from "@/components/ui/data-error";
 import { formatIso, formatNumber, formatRelative } from "@/lib/utils";
 import type { ObjectType } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-function sampleForGlobe(objects: GlobeObjectSummary[], cap = 600): GlobeObjectSummary[] {
-  if (objects.length <= cap) return objects;
-  const stride = objects.length / cap;
-  return Array.from({ length: cap }, (_, index) => objects[Math.floor(index * stride)]);
-}
-
 export default async function OverviewPage() {
-  const snapshot = await readSnapshot();
-  const stats = computeStats(snapshot);
-  const analytics = computeAnalytics(snapshot);
-  const history = await readHistory();
-  const globeObjects = sampleForGlobe(
-    (snapshot?.objects ?? []).map((object) => ({
-      noradId: object.noradId,
-      name: object.name,
-      objectType: object.objectType,
-      meanAltitudeKm: object.derived?.meanAltitudeKm ?? null,
-      epoch: object.elements?.epoch ?? null,
-    })),
-  );
-  const providerFailures = (snapshot?.providers ?? []).filter((provider) => provider.status !== "ok");
+  const { data, error } = await loadOverviewData();
+  const { stats, analytics, history, changes, providers, globeObjects, hasSnapshot } = data;
+  const providerFailures = providers.filter((provider) => provider.status !== "ok");
   const typeMax = Math.max(1, ...analytics.byType.map((item) => item.value));
   const altitudeMax = Math.max(1, ...analytics.byAltitudeBand.map((item) => item.value));
 
@@ -48,13 +31,15 @@ export default async function OverviewPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Badge tone={snapshot ? "signal" : "warn"}>
+          <Badge tone={hasSnapshot && !error ? "signal" : "warn"}>
             <Radio className="size-3" />
-            {snapshot ? "CATALOGUE ONLINE" : "AWAITING SYNC"}
+            {hasSnapshot && !error ? "CATALOGUE ONLINE" : error ? "DATA UNAVAILABLE" : "AWAITING SYNC"}
           </Badge>
           <SyncButton />
         </div>
       </div>
+
+      {error ? <DataError message={error} /> : null}
 
       <Panel>
         <PanelHeader eyebrow="CATALOGUE SNAPSHOT" title="Key figures" action={
@@ -115,7 +100,7 @@ export default async function OverviewPage() {
           <Panel>
             <PanelHeader eyebrow="DATA PROVIDERS" title="Synchronization status" />
             <PanelBody className="space-y-2.5">
-              {(snapshot?.providers ?? []).slice(0, 8).map((provider) => (
+              {providers.slice(0, 8).map((provider) => (
                 <div key={provider.name} className="flex items-start justify-between gap-2 border-b border-line/60 pb-2 last:border-0 last:pb-0">
                   <div className="min-w-0">
                     <div className="truncate font-mono text-[10px] text-slate-300">{provider.name}</div>
@@ -128,8 +113,8 @@ export default async function OverviewPage() {
                   </Badge>
                 </div>
               ))}
-              {!snapshot ? <div className="py-4 text-center font-mono text-[11px] text-muted">NO PROVIDER RUN RECORDED</div> : null}
-              {snapshot ? (
+              {providers.length === 0 ? <div className="py-4 text-center font-mono text-[11px] text-muted">NO PROVIDER RUN RECORDED</div> : null}
+              {providers.length ? (
                 <Link href="/settings" className="block pt-1 text-[11px] text-accent hover:underline">VIEW ALL PROVIDERS →</Link>
               ) : null}
             </PanelBody>
@@ -157,9 +142,9 @@ export default async function OverviewPage() {
         <Panel>
           <PanelHeader eyebrow="CATALOGUE ACTIVITY" title="Recorded changes" action={<Link href="/events" className="font-mono text-[10px] text-accent hover:underline">ALL EVENTS →</Link>} />
           <PanelBody className="p-0">
-            {snapshot?.changes?.length ? (
+            {changes.length ? (
               <ul className="divide-y divide-line/70">
-                {snapshot.changes.slice(0, 6).map((change, index) => (
+                {changes.slice(0, 6).map((change, index) => (
                   <li key={`${change.noradId}-${index}`} className="flex items-center gap-3 px-4 py-2.5">
                     <Activity className="size-3.5 shrink-0 text-accent" />
                     <div className="min-w-0 flex-1">

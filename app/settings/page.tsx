@@ -4,14 +4,16 @@ import { Badge, Metric } from "@/components/ui/primitives";
 import { SyncButton } from "@/components/dashboard/sync-button";
 import { CONFIG, GP_GROUPS } from "@/lib/config";
 import { ORBIT_BOUNDARIES } from "@/lib/orbital/elements";
-import { readSnapshot } from "@/lib/data/store";
+import { loadSettingsData } from "@/lib/data/app-data";
+import { DataError } from "@/components/ui/data-error";
 import { formatIso, formatNumber } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Settings" };
 export const dynamic = "force-dynamic";
 
 export default async function SettingsPage() {
-  const snapshot = await readSnapshot();
+  const { data, error } = await loadSettingsData();
+  const { providers, stats } = data;
   return (
     <div className="space-y-4">
       <div className="border-b border-line pb-4">
@@ -23,6 +25,8 @@ export default async function SettingsPage() {
         </p>
       </div>
 
+      {error ? <DataError message={error} /> : null}
+
       <div className="grid gap-4 xl:grid-cols-2">
         <Panel>
           <PanelHeader eyebrow="PROVIDER" title="CelesTrak integration" action={<SyncButton compact />} />
@@ -30,8 +34,8 @@ export default async function SettingsPage() {
             <div className="grid grid-cols-2 gap-4">
               <Metric label="Refresh interval" value={`${CONFIG.provider.refreshHours} h`} note="Minimum cache lifetime" />
               <Metric label="GP groups" value={String(GP_GROUPS.length)} note="Configured source groups" />
-              <Metric label="Provider status" value={snapshot?.providers.some((p) => p.status === "failed") ? "DEGRADED" : snapshot ? "OK" : "UNSET"} note="Last synchronization" />
-              <Metric label="Records" value={formatNumber(snapshot?.objects.length ?? 0)} note="Normalized GP objects" />
+              <Metric label="Provider status" value={providers.some((p) => p.status === "failed") ? "DEGRADED" : providers.length ? "OK" : "UNSET"} note="Last synchronization" />
+              <Metric label="Records" value={formatNumber(stats.totalObjects)} note="Normalized GP objects" />
             </div>
             <div className="border-t border-line pt-3">
               <div className="eyebrow mb-2">ENDPOINTS</div>
@@ -91,7 +95,7 @@ export default async function SettingsPage() {
       <Panel>
         <PanelHeader eyebrow="PROVIDER RUN LOG" title="Last synchronization detail" />
         <PanelBody className="p-0">
-          {snapshot ? (
+          {providers.length ? (
             <div className="overflow-x-auto">
               <table className="w-full min-w-[720px] text-left font-mono text-[10px]">
                 <thead className="border-b border-line text-muted">
@@ -105,7 +109,7 @@ export default async function SettingsPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line/70">
-                  {snapshot.providers.map((provider) => (
+                  {providers.map((provider) => (
                     <tr key={provider.name} className="text-slate-300">
                       <td className="px-4 py-2">{provider.name}</td>
                       <td className="px-4 py-2">

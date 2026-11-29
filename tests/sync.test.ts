@@ -1,23 +1,28 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { fetchSatcat, fetchGpGroup, readSnapshot, writeSnapshot, appendHistory } = vi.hoisted(() => ({
+const {
+  fetchSatcat,
+  fetchGpGroup,
+  getSyncBaseline,
+  writeSnapshot,
+  recordDegradedRun,
+} = vi.hoisted(() => ({
   fetchSatcat: vi.fn(),
   fetchGpGroup: vi.fn(),
-  readSnapshot: vi.fn(),
+  getSyncBaseline: vi.fn(),
   writeSnapshot: vi.fn(),
-  appendHistory: vi.fn(),
+  recordDegradedRun: vi.fn(),
 }));
 
 vi.mock("@/lib/providers/celestrak-client", () => ({ fetchSatcat, fetchGpGroup }));
-vi.mock("@/lib/data/store", () => ({
-  readSnapshot,
-  writeSnapshot,
-  appendHistory,
+vi.mock("@/lib/data/repositories", () => ({
+  getCatalogueRepository: () => ({ getSyncBaseline, writeSnapshot, recordDegradedRun }),
+}));
+vi.mock("@/lib/data/sync-lock", () => ({
   withSyncLock: (task: () => Promise<unknown>) => task(),
 }));
 
 import { synchronizeCatalogue } from "@/lib/data/sync";
-import type { CatalogSnapshot } from "@/lib/types";
 
 const gp = {
   OBJECT_NAME: "TEST OBJECT",
@@ -42,9 +47,9 @@ const gp = {
 describe("catalogue synchronization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    readSnapshot.mockResolvedValue(null);
-    writeSnapshot.mockResolvedValue(undefined);
-    appendHistory.mockResolvedValue(undefined);
+    getSyncBaseline.mockResolvedValue(null);
+    writeSnapshot.mockResolvedValue(42);
+    recordDegradedRun.mockResolvedValue(undefined);
     fetchSatcat.mockResolvedValue({
       data: [
         {
@@ -84,21 +89,26 @@ describe("catalogue synchronization", () => {
     });
   });
 
-  it("writes a snapshot derived from providers and records a checkpoint", async () => {
+  it("writes a transactional snapshot derived from providers", async () => {
     const result = await synchronizeCatalogue();
-    expect(result.snapshot.objects).toHaveLength(1);
-    expect(result.snapshot.objects[0].objectType).toBe("PAYLOAD");
-    expect(result.snapshot.publishedCatalogueCount).toBe(1);
-    expect(result.snapshot.changes).toHaveLength(0);
-    expect(writeSnapshot).toHaveBeenCalledOnce();
-    expect(appendHistory).toHaveBeenCalledOnce();
+    expect(result.objectCount).toBe(1);
+    expect(result.status).toBe("ok");
     expect(result.failedGroups).toEqual([]);
+    expect(writeSnapshot).toHaveBeenCalledOnce();
+
+    const [input] = writeSnapshot.mock.calls[0];
+    expect(input.objectsToUpsert).toHaveLength(1);
+    expect(input.objectsToUpsert[0].objectType).toBe("PAYLOAD");
+    expect(input.publishedCatalogueCount).toBe(1);
+    expect(input.changes).toHaveLength(0);
+    expect(recordDegradedRun).not.toHaveBeenCalled();
   });
 
   it("preserves the previous snapshot when every provider fails", async () => {
     fetchSatcat.mockRejectedValue(new Error("Provider unreachable"));
     fetchGpGroup.mockRejectedValue(new Error("Rate limited"));
     await expect(synchronizeCatalogue()).rejects.toThrow(/preserved/);
+    expect(recordDegradedRun).toHaveBeenCalledOnce();
     expect(writeSnapshot).not.toHaveBeenCalled();
   });
 
@@ -110,22 +120,19 @@ describe("catalogue synchronization", () => {
       error: "Provider timed out",
     });
     const result = await synchronizeCatalogue();
-    expect(result.snapshot.providers[0].status).toBe("stale");
-    expect(result.snapshot.providers[0].error).toBe("Provider timed out");
+    expect(result.providers[0].status).toBe("stale");
+    expect(result.providers[0].error).toBe("Provider timed out");
   });
 
-  it("detects newly ingested objects against a previous snapshot", async () => {
-    const previous: CatalogSnapshot = {
-      version: 1,
+  it("detects newly ingested objects against a previous baseline", async () => {
+    getSyncBaseline.mockResolvedValue({
       generatedAt: "2026-11-28T00:00:00Z",
-      objects: [],
-      providers: [],
       publishedCatalogueCount: 0,
-      changes: [],
-    };
-    readSnapshot.mockResolvedValue(previous);
+      objects: [],
+    });
     const result = await synchronizeCatalogue();
     expect(result.newObjects).toBe(1);
-    expect(result.snapshot.changes[0].kind).toBe("new");
+    const [input] = writeSnapshot.mock.calls[0];
+    expect(input.changes[0].kind).toBe("new");
   });
 });

@@ -3,10 +3,12 @@
 import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { RefreshCw, TriangleAlert } from "lucide-react";
+import { useSyncToken } from "@/components/dashboard/sync-token-context";
 import { Button } from "@/components/ui/primitives";
 
 export function SyncButton({ compact = false }: { compact?: boolean }) {
   const router = useRouter();
+  const syncToken = useSyncToken();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -14,7 +16,10 @@ export function SyncButton({ compact = false }: { compact?: boolean }) {
     setBusy(true);
     setError(null);
     try {
-      const response = await fetch("/api/sync", { method: "POST" });
+      const response = await fetch("/api/sync", {
+        method: "POST",
+        headers: syncToken ? { "x-orbital-watch-sync-token": syncToken } : undefined,
+      });
       const payload = (await response.json()) as { ok?: boolean; error?: string; failedGroups?: string[] };
       if (!response.ok || !payload.ok) {
         setError(payload.error ?? `Synchronization failed (HTTP ${response.status})`);

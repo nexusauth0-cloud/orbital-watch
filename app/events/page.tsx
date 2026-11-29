@@ -3,16 +3,16 @@ import Link from "next/link";
 import { Activity, CalendarClock, CircleDot } from "lucide-react";
 import { Panel, PanelBody, PanelHeader } from "@/components/ui/panel";
 import { Badge, EmptyState } from "@/components/ui/primitives";
-import { readHistory, readSnapshot } from "@/lib/data/store";
+import { loadEventsData } from "@/lib/data/app-data";
+import { DataError } from "@/components/ui/data-error";
 import { formatIso, formatNumber, formatRelative } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Events" };
 export const dynamic = "force-dynamic";
 
 export default async function EventsPage() {
-  const snapshot = await readSnapshot();
-  const history = await readHistory().then((items) => [...items].reverse());
-  const changes = snapshot?.changes ?? [];
+  const { data, error } = await loadEventsData();
+  const { changes, history } = data;
 
   return (
     <div className="space-y-4">
@@ -24,6 +24,8 @@ export default async function EventsPage() {
           conjunctions are inferred here.
         </p>
       </div>
+
+      {error ? <DataError message={error} /> : null}
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_360px]">
         <Panel>

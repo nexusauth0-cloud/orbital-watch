@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { TrackerWorkspace } from "@/components/tracker/tracker-workspace";
-import { readSnapshot } from "@/lib/data/store";
+import { DataError } from "@/components/ui/data-error";
+import { loadTrackerData } from "@/lib/data/app-data";
 import { formatNumber } from "@/lib/utils";
 
 export const metadata: Metadata = { title: "Live Tracker" };
@@ -11,17 +12,10 @@ export default async function TrackerPage({
 }: {
   searchParams: Promise<{ object?: string }>;
 }) {
-  const snapshot = await readSnapshot();
   const { object } = await searchParams;
   const initialId = object && /^\d{1,6}$/.test(object) ? Number(object) : null;
   const initialTime = new Date().toISOString();
-  const objects = (snapshot?.objects ?? []).map((item) => ({
-    noradId: item.noradId,
-    name: item.name,
-    objectType: item.objectType,
-    meanAltitudeKm: item.derived?.meanAltitudeKm ?? null,
-    epoch: item.elements?.epoch ?? null,
-  }));
+  const { data, error } = await loadTrackerData(initialId);
 
   return (
     <div className="space-y-4">
@@ -35,12 +29,13 @@ export default async function TrackerPage({
           </p>
         </div>
         <div className="font-mono text-[10px] text-muted">
-          {formatNumber(objects.length)} OBJECTS WITH ELEMENTS AVAILABLE
+          {formatNumber(data.objects.length)} OBJECTS WITH ELEMENTS AVAILABLE
         </div>
       </div>
+      {error ? <DataError message={error} /> : null}
       <TrackerWorkspace
-        objects={objects}
-        syncedAt={snapshot?.generatedAt ?? null}
+        objects={data.objects}
+        syncedAt={data.syncedAt}
         initialSelectedId={initialId}
         initialTime={initialTime}
       />

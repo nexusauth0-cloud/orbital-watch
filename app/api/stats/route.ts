@@ -1,21 +1,35 @@
 import { NextResponse } from "next/server";
-import { readHistory, readSnapshot, isSyncRunning } from "@/lib/data/store";
-import { computeStats } from "@/lib/data/stats";
+import { getCatalogueRepository } from "@/lib/data/repositories";
+import { isSyncRunning } from "@/lib/data/sync-lock";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const snapshot = await readSnapshot();
-  const history = await readHistory();
-  return NextResponse.json(
-    {
-      stats: computeStats(snapshot),
-      history,
-      providers: snapshot?.providers ?? [],
-      changes: snapshot?.changes.slice(0, 25) ?? [],
-      syncRunning: isSyncRunning(),
-      hasSnapshot: snapshot !== null,
-    },
-    { headers: { "Cache-Control": "no-store" } },
-  );
+  try {
+    const repository = getCatalogueRepository();
+    const [stats, history, providers, changes, state, syncRunning] = await Promise.all([
+      repository.getStats(),
+      repository.getHistory(100),
+      repository.getProviderRuns(),
+      repository.getChanges(25),
+      repository.getCurrentState(),
+      isSyncRunning(),
+    ]);
+    return NextResponse.json(
+      {
+        stats,
+        history,
+        providers,
+        changes,
+        syncRunning,
+        hasSnapshot: state !== null,
+      },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  } catch {
+    return NextResponse.json(
+      { error: "Database unavailable" },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
 }
