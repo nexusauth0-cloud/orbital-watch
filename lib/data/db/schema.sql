@@ -1,7 +1,7 @@
 -- ORBITAL WATCH PostgreSQL schema, version 1.
 -- Applied by scripts/migrate.mjs. All application queries are parameterized.
 
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version integer PRIMARY KEY,

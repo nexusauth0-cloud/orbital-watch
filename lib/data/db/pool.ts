@@ -1,52 +1,62 @@
 import { Pool, type PoolClient, type QueryResult, type QueryResultRow } from "pg";
+import { connectionConfig } from "@/lib/data/db/connection";
 import { DatabaseUnavailableError } from "@/lib/data/errors";
 import { readServerEnv } from "@/lib/env";
 
-let pool: Pool | null = null;
-
-function connectionOptions(): {
-  connectionString: string;
-  ssl?: { rejectUnauthorized: boolean };
-  family?: 4;
-  options?: string;
-} {
-  let env;
-  try {
-    env = readServerEnv();
-  } catch {
-    throw new DatabaseUnavailableError("Database is not configured");
-  }
-  const connectionString = env.DATABASE_URL;
-  const parsed = new URL(connectionString);
-  const local = ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
-  return {
-    connectionString,
-    // Neon requires TLS; local Postgres does not. Never disable verification for remote hosts.
-    ssl: local ? undefined : { rejectUnauthorized: true },
-    // Neon advertises AAAA records that are unreachable from this environment; pin IPv4.
-    family: local ? undefined : 4,
-    options: `-c search_path=${env.PG_SCHEMA}`,
-  };
+interface PoolState {
+  pool: Pool;
+  searchPath: string;
 }
 
+let poolPromise: Promise<PoolState> | null = null;
+const preparedClients = new WeakSet<PoolClient>();
+
 /** Lazily created, bounded pool. Serverless instances share the Neon pooler. */
-export function getPool(): Pool {
-  if (!pool) {
-    pool = new Pool({
-      ...connectionOptions(),
-      max: 3,
-      min: 0,
-      idleTimeoutMillis: 10_000,
-      connectionTimeoutMillis: 5_000,
-      allowExitOnIdle: true,
-      application_name: "orbital-watch",
-    });
-    // Prevent an unhandled pool error from crashing a serverless invocation.
-    pool.on("error", () => {
-      // Swallowed intentionally: individual queries surface their own errors.
+export function getPool(): Promise<PoolState> {
+  if (!poolPromise) {
+    poolPromise = (async () => {
+      let env;
+      try {
+        env = readServerEnv();
+      } catch {
+        throw new DatabaseUnavailableError("Database is not configured");
+      }
+      const config = await connectionConfig(env.DATABASE_URL, "orbital-watch");
+      const pool = new Pool({
+        ...config,
+        max: 3,
+        min: 0,
+        idleTimeoutMillis: 10_000,
+        connectionTimeoutMillis: 5_000,
+        allowExitOnIdle: true,
+      });
+      // Prevent an unhandled pool error from crashing a serverless invocation.
+      pool.on("error", () => {
+        // Swallowed intentionally: individual queries surface their own errors.
+      });
+      return { pool, searchPath: `${env.PG_SCHEMA},public` };
+    })().catch((error) => {
+      poolPromise = null;
+      throw error;
     });
   }
-  return pool;
+  return poolPromise;
+}
+
+async function acquire(): Promise<{ client: PoolClient; release: () => void }> {
+  const state = await getPool();
+  const client = await state.pool.connect();
+  try {
+    if (!preparedClients.has(client)) {
+      // Neon's pooler ignores startup `options`; set the search path in-session.
+      await client.query("SELECT set_config('search_path', $1, false)", [state.searchPath]);
+      preparedClients.add(client);
+    }
+    return { client, release: () => client.release() };
+  } catch (error) {
+    client.release(error instanceof Error ? error : undefined);
+    throw error;
+  }
 }
 
 function assertTestFailure(): void {
@@ -68,10 +78,14 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   params: readonly unknown[] = [],
 ): Promise<QueryResult<T>> {
   assertTestFailure();
+  let connection: Awaited<ReturnType<typeof acquire>> | null = null;
   try {
-    return await getPool().query<T>(text, params as unknown[]);
+    connection = await acquire();
+    return await connection.client.query<T>(text, params as unknown[]);
   } catch (error) {
     throw databaseError(error);
+  } finally {
+    connection?.release();
   }
 }
 
@@ -94,30 +108,28 @@ export async function withTransaction<T>(
   task: (client: TransactionClient) => Promise<T>,
 ): Promise<T> {
   assertTestFailure();
-  let client: PoolClient;
+  let connection: Awaited<ReturnType<typeof acquire>> | null = null;
   try {
-    client = await getPool().connect();
-  } catch (error) {
-    throw databaseError(error);
-  }
-  try {
-    await client.query("BEGIN");
+    connection = await acquire();
+    await connection.client.query("BEGIN");
     const result = await task({
       query: <R extends QueryResultRow = QueryResultRow>(
         text: string,
         params: readonly unknown[] = [],
-      ) => client.query<R>(text, params as unknown[]),
+      ) => connection!.client.query<R>(text, params as unknown[]),
     });
-    await client.query("COMMIT");
+    await connection.client.query("COMMIT");
     return result;
   } catch (error) {
-    try {
-      await client.query("ROLLBACK");
-    } catch {
-      // The connection may already be broken; the original error is more useful.
+    if (connection) {
+      try {
+        await connection.client.query("ROLLBACK");
+      } catch {
+        // The connection may already be broken; the original error is more useful.
+      }
     }
     throw databaseError(error);
   } finally {
-    client.release();
+    connection?.release();
   }
 }
