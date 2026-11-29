@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { OrbitalObject } from "@/lib/types";
 
 /** Stable content hash; intentionally excludes the per-run `updatedAt` timestamp. */
@@ -19,11 +20,5 @@ export function hashOrbitalObject(object: OrbitalObject): string {
     derived: object.derived,
     sources: [...object.sources].sort(),
   };
-  let hash = 2166136261;
-  const text = JSON.stringify(payload);
-  for (let index = 0; index < text.length; index++) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0");
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }

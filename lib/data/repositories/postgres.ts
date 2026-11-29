@@ -575,7 +575,7 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
         generatedAt: input.generatedAt,
         durationMs: meta.durationMs,
         status: meta.status,
-        objectCount: (await liveObjectCount(client)) + meta.newObjects - input.removedNoradIds.length,
+        objectCount: 0,
         publishedCatalogueCount: input.publishedCatalogueCount,
         newObjects: meta.newObjects,
         updatedElements: meta.updatedElements,
@@ -587,6 +587,10 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
         await client.query("DELETE FROM orbital_objects WHERE norad_id = ANY($1::int[])", [input.removedNoradIds]);
       }
       await upsertObjects(client, input.objectsToUpsert);
+      await client.query("UPDATE sync_runs SET object_count = $1 WHERE id = $2", [
+        await liveObjectCount(client),
+        syncRunId,
+      ]);
       await insertChanges(client, syncRunId, input.changes);
       await client.query(
         `INSERT INTO catalogue_state (singleton, sync_run_id, generated_at, published_catalogue_count)
@@ -598,7 +602,12 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
            updated_at = now()`,
         [syncRunId, input.generatedAt, input.publishedCatalogueCount],
       );
-      await client.query(`DELETE FROM sync_runs WHERE generated_at < now() - interval '90 days'`);
+      // Retain the run referenced by catalogue_state: it FK-cascades the state row.
+      await client.query(
+        `DELETE FROM sync_runs
+         WHERE generated_at < now() - interval '90 days'
+           AND id <> (SELECT sync_run_id FROM catalogue_state WHERE singleton = true)`,
+      );
       return syncRunId;
     });
   }

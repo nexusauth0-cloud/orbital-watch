@@ -9,7 +9,13 @@ let localInFlight = false;
 export async function withSyncLock<T>(task: () => Promise<T>): Promise<T> {
   if (localInFlight) throw new SyncAlreadyRunningError();
   localInFlight = true;
-  const token = await getSyncLockRepository().acquire(SYNC_LOCK_NAME, CONFIG.syncLeaseMs ?? SYNC_LOCK_TTL_MS);
+  let token: string | null;
+  try {
+    token = await getSyncLockRepository().acquire(SYNC_LOCK_NAME, CONFIG.syncLeaseMs ?? SYNC_LOCK_TTL_MS);
+  } catch (error) {
+    localInFlight = false;
+    throw error;
+  }
   if (!token) {
     localInFlight = false;
     throw new SyncAlreadyRunningError();
