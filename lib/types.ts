@@ -65,15 +65,69 @@ export interface OrbitalObject {
   updatedAt: string;
 }
 
+export type ProviderStatus = "ok" | "stale" | "failed" | "incomplete" | "not-verified";
+
+export type ProviderFailureKind =
+  | "none"
+  | "not-modified"
+  | "rate-limited"
+  | "http-error"
+  | "timeout"
+  | "network"
+  | "truncated-response"
+  | "invalid-payload"
+  | "incomplete-payload"
+  | "covered"
+  | "budget";
+
 export interface ProviderRun {
   name: string;
-  status: "ok" | "stale" | "failed";
+  status: ProviderStatus;
   records: number;
   fetchedAt: string;
   /** Age of the underlying provider data, when the provider reports it. */
   providerEpoch: string | null;
   error: string | null;
   cached: boolean;
+  failureKind: ProviderFailureKind;
+  httpStatus: number | null;
+  /** Records downloaded and parsed, before validation. */
+  downloaded: number;
+  /** Records accepted by the schema. */
+  validated: number;
+  /** Records rejected by the schema or deduplication. */
+  rejected: number;
+  /** Duplicate NORAD identifiers inside one provider response. */
+  duplicates: number;
+  /** Number of records in the previous cached copy, when available. */
+  expected: number | null;
+  cacheAgeMs: number | null;
+  /** Human-readable context that is not an error (for example, coverage). */
+  note: string | null;
+}
+
+export interface SyncCompleteness {
+  groupsExpected: number;
+  groupsAttempted: number;
+  groupsSuccessful: number;
+  groupsFailed: number;
+  groupsStale: number;
+  groupsIncomplete: number;
+  groupsNotVerified: number;
+  /** Groups intentionally not downloaded because a primary group covers them. */
+  groupsCovered: number;
+  recordsDownloaded: number;
+  recordsCached: number;
+  recordsValidated: number;
+  recordsInvalid: number;
+  recordsDuplicate: number;
+  recordsInserted: number;
+  recordsUpdated: number;
+  recordsUnchanged: number;
+  recordsOlderSkipped: number;
+  recordsRemoved: number;
+  recordsRemovalSkipped: number;
+  finalCatalogueSize: number;
 }
 
 export interface CatalogChange {

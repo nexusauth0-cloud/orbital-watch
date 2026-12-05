@@ -1,18 +1,23 @@
 import { randomUUID } from "node:crypto";
-import type { QueryResultRow } from "pg";
+import { Client, type QueryResultRow } from "pg";
 import { CONFIG } from "@/lib/config";
+import { connectionConfig } from "@/lib/data/db/connection";
 import { query, queryOne, withTransaction, type TransactionClient } from "@/lib/data/db/pool";
 import { hashOrbitalObject } from "@/lib/data/hash";
+import { readServerEnv } from "@/lib/env";
 import type {
   CatalogChange,
   CatalogStats,
   DerivedOrbit,
   OrbitalElements,
   OrbitalObject,
+  ProviderFailureKind,
   ProviderRun,
+  SyncCompleteness,
 } from "@/lib/types";
 import type { CatalogQuery } from "@/lib/data/queries";
 import type {
+  BaselineMetadata,
   CatalogAnalytics,
   CatalogueRepository,
   CatalogPage,
@@ -22,11 +27,15 @@ import type {
   HistoryPoint,
   ObjectSummary,
   ProviderCacheEntry,
+  ProviderCacheMetadata,
   ProviderCacheRepository,
-  SyncBaseline,
+  SyncCandidate,
+  SyncDiff,
   SyncLockRepository,
+  SyncRunSummary,
   WriteSnapshotInput,
   WriteSnapshotMeta,
+  WriteSnapshotResult,
 } from "@/lib/data/repositories/types";
 
 const OBJECT_COLUMNS = `
@@ -90,6 +99,22 @@ function number(value: unknown): number {
   return typeof value === "number" ? value : Number(value);
 }
 
+function idArray(value: unknown): number[] {
+  return Array.isArray(value) ? value.map(number) : [];
+}
+
+function emptySyncDiff(): SyncDiff {
+  return {
+    newIds: [],
+    updatedIds: [],
+    updatedElementIds: [],
+    unchangedCount: 0,
+    olderSkippedCount: 0,
+    removalSkippedCount: 0,
+    removals: [],
+  };
+}
+
 function mapObject(row: QueryResultRow): OrbitalObject {
   const elements = jsonValue<OrbitalElements>(row.elements);
   return {
@@ -115,12 +140,21 @@ function mapObject(row: QueryResultRow): OrbitalObject {
 function mapProviderRun(row: QueryResultRow): ProviderRun {
   return {
     name: String(row.name),
-    status: row.status,
+    status: row.status as ProviderRun["status"],
     records: number(row.records),
     fetchedAt: iso(row.fetched_at) ?? new Date(0).toISOString(),
     providerEpoch: iso(row.provider_epoch),
     error: row.error ?? null,
     cached: Boolean(row.cached),
+    failureKind: (row.failure_kind ?? "none") as ProviderFailureKind,
+    httpStatus: row.http_status === null || row.http_status === undefined ? null : number(row.http_status),
+    downloaded: number(row.downloaded ?? 0),
+    validated: number(row.validated ?? row.records ?? 0),
+    rejected: number(row.rejected ?? 0),
+    duplicates: number(row.duplicates ?? 0),
+    expected: row.expected === null || row.expected === undefined ? null : number(row.expected),
+    cacheAgeMs: row.cache_age_ms === null || row.cache_age_ms === undefined ? null : number(row.cache_age_ms),
+    note: row.note ?? null,
   };
 }
 
@@ -206,6 +240,8 @@ async function insertSyncRun(
     newObjects: number;
     updatedElements: number;
     failedGroups: string[];
+    degradedGroups: string[];
+    completeness: SyncCompleteness;
     byType: Record<string, number>;
   },
 ): Promise<number> {
@@ -213,8 +249,8 @@ async function insertSyncRun(
     `INSERT INTO sync_runs (
        started_at, generated_at, status, duration_ms, object_count,
        published_catalogue_count, new_objects, updated_elements,
-       failed_groups, by_type
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb)
+       failed_groups, degraded_groups, completeness, by_type
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11::jsonb, $12::jsonb)
      RETURNING id`,
     [
       input.startedAt,
@@ -226,6 +262,8 @@ async function insertSyncRun(
       input.newObjects,
       input.updatedElements,
       JSON.stringify(input.failedGroups),
+      JSON.stringify(input.degradedGroups),
+      JSON.stringify(input.completeness),
       JSON.stringify(input.byType),
     ],
   );
@@ -237,7 +275,25 @@ async function insertProviderRuns(
   syncRunId: number,
   providers: readonly ProviderRun[],
 ): Promise<void> {
-  const columns = ["sync_run_id", "name", "status", "records", "fetched_at", "provider_epoch", "error", "cached"];
+  const columns = [
+    "sync_run_id",
+    "name",
+    "status",
+    "records",
+    "fetched_at",
+    "provider_epoch",
+    "error",
+    "cached",
+    "failure_kind",
+    "http_status",
+    "downloaded",
+    "validated",
+    "rejected",
+    "duplicates",
+    "expected",
+    "cache_age_ms",
+    "note",
+  ];
   const width = columns.length;
   for (const batch of chunks(providers, 200)) {
     const values = batch.flatMap((provider) => [
@@ -249,6 +305,15 @@ async function insertProviderRuns(
       provider.providerEpoch,
       provider.error,
       provider.cached,
+      provider.failureKind,
+      provider.httpStatus,
+      provider.downloaded,
+      provider.validated,
+      provider.rejected,
+      provider.duplicates,
+      provider.expected,
+      provider.cacheAgeMs,
+      provider.note,
     ]);
     const rows = batch.map((_, index) => `(${placeholders(index * width + 1, width)})`).join(", ");
     await client.query(
@@ -410,7 +475,34 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
       at: iso(row.at) ?? new Date(0).toISOString(),
       publishedCatalogueCount: row.published_catalogue_count === null ? null : number(row.published_catalogue_count),
       objectsWithElements: number(row.objects_with_elements),
+      catalogueSize: number(row.objects_with_elements),
       byType: jsonValue<Record<string, number>>(row.by_type) ?? {},
+    }));
+  }
+
+  async getSyncRuns(limit: number): Promise<SyncRunSummary[]> {
+    const result = await query<QueryResultRow>(
+      `SELECT id, started_at, generated_at, status, duration_ms, object_count,
+              published_catalogue_count, new_objects, updated_elements,
+              failed_groups, degraded_groups, completeness
+       FROM sync_runs
+       ORDER BY generated_at DESC, id DESC
+       LIMIT $1`,
+      [limit],
+    );
+    return result.rows.map((row) => ({
+      id: number(row.id),
+      startedAt: iso(row.started_at) ?? new Date(0).toISOString(),
+      generatedAt: iso(row.generated_at) ?? new Date(0).toISOString(),
+      status: row.status,
+      durationMs: number(row.duration_ms),
+      objectCount: number(row.object_count),
+      publishedCatalogueCount: row.published_catalogue_count === null ? null : number(row.published_catalogue_count),
+      newObjects: number(row.new_objects),
+      updatedElements: number(row.updated_elements),
+      failedGroups: jsonValue<string[]>(row.failed_groups) ?? [],
+      degradedGroups: jsonValue<string[]>(row.degraded_groups) ?? [],
+      completeness: jsonValue<SyncCompleteness>(row.completeness),
     }));
   }
 
@@ -427,7 +519,9 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
 
   async getProviderRuns(): Promise<ProviderRun[]> {
     const result = await query<QueryResultRow>(
-      `SELECT name, status, records, fetched_at, provider_epoch, error, cached
+      `SELECT name, status, records, fetched_at, provider_epoch, error, cached,
+              failure_kind, http_status, downloaded, validated, rejected, duplicates,
+              expected, cache_age_ms, note
        FROM provider_runs
        WHERE sync_run_id = (SELECT sync_run_id FROM catalogue_state WHERE singleton = true)
        ORDER BY id`,
@@ -471,31 +565,147 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
   }
 
   async getPropagationObjects(limit: number): Promise<OrbitalObject[]> {
+    // Conjunction screening needs only the element set and display labels.
+    // Avoid transferring the full catalogue rows, which times out on large catalogues.
     const result = await query<QueryResultRow>(
-      `SELECT ${OBJECT_COLUMNS} FROM orbital_objects WHERE has_elements ORDER BY norad_id LIMIT $1`,
+      `SELECT norad_id, name, object_type, elements
+       FROM orbital_objects WHERE has_elements ORDER BY norad_id LIMIT $1`,
       [limit],
     );
-    return result.rows.map(mapObject);
+    return result.rows.map((row) => ({
+      noradId: number(row.norad_id),
+      name: String(row.name),
+      objectType: row.object_type,
+      internationalDesignator: null,
+      sourceObjectType: null,
+      owner: null,
+      launchDate: null,
+      launchSite: null,
+      opsStatus: "UNKNOWN",
+      sourceOpsStatus: null,
+      decayDate: null,
+      elements: jsonValue<OrbitalElements>(row.elements),
+      tle: null,
+      derived: null,
+      sources: [],
+      updatedAt: new Date(0).toISOString(),
+    }));
   }
 
-  async getSyncBaseline(): Promise<SyncBaseline | null> {
-    const state = await this.getCurrentState();
-    if (!state) return null;
+  async getBaselineMetadata(ids: readonly number[]): Promise<BaselineMetadata[]> {
+    if (ids.length === 0) return [];
     const result = await query<QueryResultRow>(
-      `SELECT norad_id, name, record_hash, element_epoch, element_set_no, decay_date
-       FROM orbital_objects ORDER BY norad_id`,
+      `SELECT norad_id, name, international_designator, object_type, source_object_type,
+              owner_name, launch_date, launch_site, ops_status, source_ops_status, decay_date
+       FROM orbital_objects WHERE norad_id = ANY($1::int[])`,
+      [ids],
     );
-    return {
-      generatedAt: state.generatedAt,
-      publishedCatalogueCount: state.publishedCatalogueCount,
-      objects: result.rows.map((row) => ({
-        noradId: number(row.norad_id),
-        name: String(row.name),
-        recordHash: String(row.record_hash),
-        elementEpoch: iso(row.element_epoch),
-        elementSetNo: row.element_set_no === null ? null : number(row.element_set_no),
-        decayDate: row.decay_date ?? null,
+    return result.rows.map((row) => ({
+      noradId: number(row.norad_id),
+      name: String(row.name),
+      internationalDesignator: row.international_designator ?? null,
+      objectType: row.object_type,
+      sourceObjectType: row.source_object_type ?? null,
+      owner: row.owner_name ?? null,
+      launchDate: row.launch_date ?? null,
+      launchSite: row.launch_site ?? null,
+      opsStatus: row.ops_status,
+      sourceOpsStatus: row.source_ops_status ?? null,
+      decayDate: row.decay_date ?? null,
+    }));
+  }
+
+  async compareSyncBaseline(
+    candidates: readonly SyncCandidate[],
+    satcatSafe: boolean,
+    trustedSources: readonly string[],
+  ): Promise<SyncDiff> {
+    const payload = JSON.stringify(
+      candidates.map((candidate) => ({
+        noradId: candidate.noradId,
+        recordHash: candidate.recordHash,
+        elementEpoch: candidate.elementEpoch,
+        elementSetNo: candidate.elementSetNo,
       })),
+    );
+    const row = await queryOne<QueryResultRow>(
+      `WITH incoming AS (
+         SELECT (value->>'noradId')::int AS norad_id,
+                value->>'recordHash' AS record_hash,
+                NULLIF(value->>'elementEpoch', '')::timestamptz AS element_epoch,
+                (value->>'elementSetNo')::int AS element_set_no
+         FROM jsonb_array_elements($1::jsonb) AS value
+       ),
+       trusted AS (
+         SELECT unnest($3::text[]) AS source
+       ),
+       classified AS (
+         SELECT i.norad_id,
+                o.norad_id AS prior_id,
+                o.record_hash AS prior_hash,
+                o.element_epoch AS prior_epoch,
+                o.element_set_no AS prior_set_no,
+                i.element_epoch,
+                i.element_set_no,
+                CASE
+                  WHEN o.norad_id IS NULL THEN 'new'
+                  WHEN o.record_hash = i.record_hash THEN 'unchanged'
+                  WHEN o.element_epoch IS NOT NULL AND i.element_epoch IS NOT NULL AND (
+                    i.element_epoch < o.element_epoch OR (
+                      i.element_epoch = o.element_epoch
+                      AND COALESCE(i.element_set_no, 0) < COALESCE(o.element_set_no, 0)
+                    )
+                  ) THEN 'older'
+                  ELSE 'updated'
+                END AS action
+         FROM incoming i
+         LEFT JOIN orbital_objects o ON o.norad_id = i.norad_id
+       ),
+       source_ok AS (
+         SELECT o.norad_id
+         FROM orbital_objects o
+         WHERE o.sources <> '{}'::text[]
+           AND NOT EXISTS (
+             SELECT 1 FROM unnest(o.sources) AS s
+             WHERE NOT EXISTS (SELECT 1 FROM trusted t WHERE t.source = s)
+           )
+       ),
+       removal AS (
+         SELECT o.norad_id, o.name
+         FROM orbital_objects o
+         LEFT JOIN incoming i ON i.norad_id = o.norad_id
+         JOIN source_ok ok ON ok.norad_id = o.norad_id
+         WHERE i.norad_id IS NULL AND o.decay_date IS NULL AND $2::boolean
+       ),
+       removal_skipped AS (
+         SELECT o.norad_id
+         FROM orbital_objects o
+         LEFT JOIN incoming i ON i.norad_id = o.norad_id
+         WHERE i.norad_id IS NULL AND o.decay_date IS NULL
+           AND NOT ($2::boolean AND EXISTS (SELECT 1 FROM source_ok ok WHERE ok.norad_id = o.norad_id))
+       )
+       SELECT
+         COALESCE((SELECT array_agg(norad_id ORDER BY norad_id) FROM classified WHERE action = 'new'), '{}'::int[]) AS new_ids,
+         COALESCE((SELECT array_agg(norad_id ORDER BY norad_id) FROM classified WHERE action = 'updated'), '{}'::int[]) AS updated_ids,
+         COALESCE((SELECT array_agg(norad_id ORDER BY norad_id) FROM classified
+                   WHERE action = 'updated'
+                     AND (prior_epoch IS DISTINCT FROM element_epoch OR prior_set_no IS DISTINCT FROM element_set_no)), '{}'::int[]) AS updated_element_ids,
+         (SELECT count(*)::int FROM classified WHERE action = 'unchanged') AS unchanged_count,
+         (SELECT count(*)::int FROM classified WHERE action = 'older') AS older_skipped_count,
+         (SELECT count(*)::int FROM removal_skipped) AS removal_skipped_count,
+         COALESCE((SELECT jsonb_agg(jsonb_build_object('noradId', norad_id, 'name', name) ORDER BY norad_id)
+                   FROM removal), '[]'::jsonb) AS removals`,
+      [payload, satcatSafe, trustedSources],
+    );
+    if (!row) return emptySyncDiff();
+    return {
+      newIds: idArray(row.new_ids),
+      updatedIds: idArray(row.updated_ids),
+      updatedElementIds: idArray(row.updated_element_ids),
+      unchangedCount: number(row.unchanged_count ?? 0),
+      olderSkippedCount: number(row.older_skipped_count ?? 0),
+      removalSkippedCount: number(row.removal_skipped_count ?? 0),
+      removals: jsonValue<Array<{ noradId: number; name: string }>>(row.removals) ?? [],
     };
   }
 
@@ -568,7 +778,7 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
     };
   }
 
-  async writeSnapshot(input: WriteSnapshotInput, meta: WriteSnapshotMeta): Promise<number> {
+  async writeSnapshot(input: WriteSnapshotInput, meta: WriteSnapshotMeta): Promise<WriteSnapshotResult> {
     return withTransaction(async (client) => {
       const syncRunId = await insertSyncRun(client, {
         startedAt: meta.startedAt,
@@ -580,17 +790,24 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
         newObjects: meta.newObjects,
         updatedElements: meta.updatedElements,
         failedGroups: meta.failedGroups,
-        byType: meta.byType,
+        degradedGroups: meta.degradedGroups,
+        completeness: meta.completeness,
+        byType: {},
       });
       await insertProviderRuns(client, syncRunId, input.providers);
       if (input.removedNoradIds.length) {
         await client.query("DELETE FROM orbital_objects WHERE norad_id = ANY($1::int[])", [input.removedNoradIds]);
       }
       await upsertObjects(client, input.objectsToUpsert);
-      await client.query("UPDATE sync_runs SET object_count = $1 WHERE id = $2", [
-        await liveObjectCount(client),
-        syncRunId,
-      ]);
+      const objectCount = await liveObjectCount(client);
+      const byType = await liveByType(client);
+      const completeness = { ...meta.completeness, finalCatalogueSize: objectCount };
+      await client.query(
+        `UPDATE sync_runs
+         SET object_count = $1, by_type = $2::jsonb, completeness = $3::jsonb
+         WHERE id = $4`,
+        [objectCount, JSON.stringify(byType), JSON.stringify(completeness), syncRunId],
+      );
       await insertChanges(client, syncRunId, input.changes);
       await client.query(
         `INSERT INTO catalogue_state (singleton, sync_run_id, generated_at, published_catalogue_count)
@@ -608,23 +825,28 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
          WHERE generated_at < now() - interval '90 days'
            AND id <> (SELECT sync_run_id FROM catalogue_state WHERE singleton = true)`,
       );
-      return syncRunId;
+      return { syncRunId, objectCount };
     });
   }
 
   async recordDegradedRun(input: DegradedRunInput): Promise<void> {
     await withTransaction(async (client) => {
+      const objectCount = await liveObjectCount(client);
+      const byType = await liveByType(client);
+      const completeness = { ...input.completeness, finalCatalogueSize: objectCount };
       const syncRunId = await insertSyncRun(client, {
         startedAt: input.startedAt,
         generatedAt: input.generatedAt,
         durationMs: Date.parse(input.generatedAt) - Date.parse(input.startedAt),
         status: "degraded",
-        objectCount: await liveObjectCount(client),
+        objectCount,
         publishedCatalogueCount: null,
         newObjects: 0,
         updatedElements: 0,
         failedGroups: input.failedGroups,
-        byType: {},
+        degradedGroups: input.degradedGroups,
+        completeness,
+        byType,
       });
       await insertProviderRuns(client, syncRunId, input.providers);
     });
@@ -634,6 +856,13 @@ export class PostgresCatalogueRepository implements CatalogueRepository {
 async function liveObjectCount(client: TransactionClient): Promise<number> {
   const result = await client.query<{ count: number }>("SELECT count(*)::int AS count FROM orbital_objects");
   return number(result.rows[0]?.count ?? 0);
+}
+
+async function liveByType(client: TransactionClient): Promise<Record<string, number>> {
+  const result = await client.query<{ object_type: string; count: number }>(
+    "SELECT object_type, count(*)::int AS count FROM orbital_objects GROUP BY object_type",
+  );
+  return Object.fromEntries(result.rows.map((row) => [row.object_type, number(row.count)]));
 }
 
 export class PostgresProviderCacheRepository implements ProviderCacheRepository {
@@ -649,6 +878,24 @@ export class PostgresProviderCacheRepository implements ProviderCacheRepository 
     };
   }
 
+  async getMetadata(key: string): Promise<ProviderCacheMetadata | null> {
+    const row = await queryOne<QueryResultRow>(
+      `SELECT fetched_at,
+              CASE
+                WHEN jsonb_typeof(payload) = 'array' THEN jsonb_array_length(payload)
+                WHEN jsonb_typeof(payload -> 'records') = 'array' THEN jsonb_array_length(payload -> 'records')
+                ELSE NULL
+              END AS records
+       FROM provider_cache WHERE key = $1`,
+      [key],
+    );
+    if (!row) return null;
+    return {
+      fetchedAt: iso(row.fetched_at) ?? new Date(0).toISOString(),
+      records: row.records === null || row.records === undefined ? null : number(row.records),
+    };
+  }
+
   async set<T>(key: string, data: T, fetchedAt: string): Promise<void> {
     await query(
       `INSERT INTO provider_cache (key, fetched_at, payload)
@@ -659,6 +906,46 @@ export class PostgresProviderCacheRepository implements ProviderCacheRepository 
          updated_at = now()`,
       [key, fetchedAt, JSON.stringify(data)],
     );
+  }
+}
+
+/**
+ * A pooled read timeout must not leave a lease that looks live for the full
+ * 15-minute TTL. Retry the owner-scoped delete on a short-lived direct client,
+ * then rely on expiry if the database is genuinely unreachable.
+ */
+async function releaseSyncLeaseDirectly(name: string, token: string): Promise<boolean> {
+  let env;
+  try {
+    env = readServerEnv();
+  } catch {
+    return false;
+  }
+  const client = new Client({
+    ...(await connectionConfig(
+      env.DATABASE_URL_UNPOOLED ?? env.DATABASE_URL,
+      "orbital-watch-lock-release",
+      `${env.PG_SCHEMA},public`,
+    )),
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 10_000,
+    statement_timeout: 10_000,
+  });
+  try {
+    await client.connect();
+    await client.query("SELECT set_config('search_path', $1, false)", [`${env.PG_SCHEMA},public`]);
+    await client.query("DELETE FROM sync_locks WHERE name = $1 AND owner_token = $2", [name, token]);
+    return true;
+  } catch (error) {
+    const cause = error as { code?: unknown; message?: unknown; name?: unknown };
+    console.warn("[orbital-watch] sync lock cleanup fallback failed", {
+      name: typeof cause.name === "string" ? cause.name.slice(0, 80) : undefined,
+      code: typeof cause.code === "string" ? cause.code.slice(0, 40) : undefined,
+      message: typeof cause.message === "string" ? cause.message.slice(0, 200) : undefined,
+    });
+    return false;
+  } finally {
+    await client.end().catch(() => {});
   }
 }
 
@@ -679,7 +966,14 @@ export class PostgresSyncLockRepository implements SyncLockRepository {
   }
 
   async release(name: string, token: string): Promise<void> {
-    await query(`DELETE FROM sync_locks WHERE name = $1 AND owner_token = $2`, [name, token]);
+    try {
+      await query(`DELETE FROM sync_locks WHERE name = $1 AND owner_token = $2`, [name, token]);
+    } catch {
+      // The pooled query logs safe metadata. Cleanup is best-effort: the
+      // owner-scoped direct retry prevents a stale lease, and expiry remains
+      // the final recovery path if the database is unavailable.
+      await releaseSyncLeaseDirectly(name, token);
+    }
   }
 
   async isHeld(name: string): Promise<boolean> {

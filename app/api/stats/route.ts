@@ -7,13 +7,14 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   try {
     const repository = getCatalogueRepository();
-    const [stats, history, providers, changes, state, syncRunning] = await Promise.all([
+    const [stats, history, providers, changes, state, syncRunning, syncRuns] = await Promise.all([
       repository.getStats(),
       repository.getHistory(100),
       repository.getProviderRuns(),
       repository.getChanges(25),
       repository.getCurrentState(),
       isSyncRunning(),
+      repository.getSyncRuns(10),
     ]);
     return NextResponse.json(
       {
@@ -22,6 +23,8 @@ export async function GET() {
         providers,
         changes,
         syncRunning,
+        syncRuns,
+        completeness: syncRuns[0]?.completeness ?? null,
         hasSnapshot: state !== null,
       },
       { headers: { "Cache-Control": "no-store" } },

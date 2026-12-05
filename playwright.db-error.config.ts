@@ -1,6 +1,7 @@
 import { defineConfig, devices } from "@playwright/test";
 
 const port = Number(process.env.E2E_DB_ERROR_PORT ?? 3101);
+const schema = process.env.E2E_PG_SCHEMA ?? "orbital_watch_e2e";
 
 export default defineConfig({
   testDir: "./tests/e2e",
@@ -15,12 +16,12 @@ export default defineConfig({
     baseURL: `http://localhost:${port}`,
   },
   webServer: {
-    command: `pnpm dev --port ${port}`,
+    command: `PG_SCHEMA=${schema} ORBITAL_WATCH_TEST_DB_FAILURE=1 pnpm dev --port ${port}`,
     url: `http://localhost:${port}`,
     reuseExistingServer: false,
     timeout: 120_000,
     env: {
-      PG_SCHEMA: process.env.E2E_PG_SCHEMA ?? "orbital_watch_e2e",
+      PG_SCHEMA: schema,
       ORBITAL_WATCH_TEST_DB_FAILURE: "1",
     },
   },

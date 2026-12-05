@@ -83,4 +83,17 @@ describe("preliminary conjunction screening", () => {
     expect(result.screened).toBe(1);
     expect(result.candidates).toHaveLength(0);
   });
+
+  it("bounds a dense co-located cluster without retaining every pair", () => {
+    const count = 600;
+    const objects = Array.from({ length: count }, (_, index) =>
+      object(70000 + index, `CLUSTER ${index}`),
+    );
+    const started = Date.now();
+    const result = screenConjunctions(snapshot(objects), epoch, 50);
+    expect(result.screened).toBe(count);
+    expect(result.candidates).toHaveLength(0);
+    expect(result.coLocatedPairsExcluded).toBe((count * (count - 1)) / 2);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
 });

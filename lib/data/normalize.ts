@@ -65,6 +65,25 @@ export interface GpWithGroup {
   fetchedAt: string;
 }
 
+function epochValue(record: GpRecord): number {
+  const value = Date.parse(`${record.EPOCH}Z`);
+  return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
+}
+
+function isFresher(candidate: GpRecord, current: GpRecord): boolean {
+  const candidateEpoch = epochValue(candidate);
+  const currentEpoch = epochValue(current);
+  if (candidateEpoch !== currentEpoch) return candidateEpoch > currentEpoch;
+  return candidate.ELEMENT_SET_NO > current.ELEMENT_SET_NO;
+}
+
+interface GpCandidate {
+  record: GpRecord;
+  group: string;
+  fetchedAt: string;
+  sources: string[];
+}
+
 /** Merge all provider groups by stable NORAD ID, keeping the freshest element set. */
 export function normalizeCatalogue(
   gpEntries: GpWithGroup[],
@@ -73,14 +92,23 @@ export function normalizeCatalogue(
   const satcatById = new Map<number, SatcatRecord>();
   for (const record of satcat ?? []) satcatById.set(record.NORAD_CAT_ID, record);
 
-  const byId = new Map<number, OrbitalObject>();
+  const byId = new Map<number, GpCandidate>();
   for (const { record, group, fetchedAt } of gpEntries) {
     const existing = byId.get(record.NORAD_CAT_ID);
     if (existing) {
       if (!existing.sources.includes(group)) existing.sources.push(group);
+      if (isFresher(record, existing.record)) {
+        existing.record = record;
+        existing.group = group;
+      }
+      if (Date.parse(fetchedAt) > Date.parse(existing.fetchedAt)) existing.fetchedAt = fetchedAt;
       continue;
     }
+    byId.set(record.NORAD_CAT_ID, { record, group, fetchedAt, sources: [group] });
+  }
 
+  const objects: OrbitalObject[] = [];
+  for (const { record, group, fetchedAt, sources } of byId.values()) {
     const satcatRecord = satcatById.get(record.NORAD_CAT_ID) ?? null;
     const satcatType = satcatRecord ? classifySatcatType(satcatRecord.OBJECT_TYPE) : "UNKNOWN";
     // Group semantics are provider-supplied, not inferred from object names.
@@ -109,7 +137,7 @@ export function normalizeCatalogue(
     };
     const ops = mapOpsStatus(satcatRecord?.OPS_STATUS_CODE);
 
-    byId.set(record.NORAD_CAT_ID, {
+    objects.push({
       noradId: record.NORAD_CAT_ID,
       internationalDesignator: sanitizeText(record.OBJECT_ID, 24),
       name: sanitizeText(record.OBJECT_NAME, 120) ?? `OBJECT ${record.NORAD_CAT_ID}`,
@@ -124,10 +152,10 @@ export function normalizeCatalogue(
       elements,
       tle: null,
       derived: deriveOrbit(elements),
-      sources: [group],
+      sources,
       updatedAt: fetchedAt,
     });
   }
 
-  return Array.from(byId.values()).sort((a, b) => a.noradId - b.noradId);
+  return objects.sort((a, b) => a.noradId - b.noradId);
 }

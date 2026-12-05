@@ -18,7 +18,7 @@ const serverEnvSchema = z.object({
     .string()
     .regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, "PG_SCHEMA must be a simple SQL identifier")
     .default("public"),
-  ORBITAL_WATCH_REFRESH_HOURS: z.coerce.number().finite().min(1).max(720).default(24),
+  ORBITAL_WATCH_REFRESH_HOURS: z.coerce.number().finite().min(1).max(720).default(6),
   ORBITAL_WATCH_SYNC_KEY: z.string().min(16).optional(),
   CRON_SECRET: z.string().min(16).optional(),
 });
@@ -36,8 +36,8 @@ export function readServerEnv(): ServerEnv {
 
 /** Non-throwing accessor for display-only configuration. */
 export function refreshHours(): number {
-  const value = Number(process.env.ORBITAL_WATCH_REFRESH_HOURS ?? 24);
-  return Number.isFinite(value) && value >= 1 && value <= 720 ? value : 24;
+  const value = Number(process.env.ORBITAL_WATCH_REFRESH_HOURS ?? 6);
+  return Number.isFinite(value) && value >= 1 && value <= 720 ? value : 6;
 }
 
 /** Returns true when both the app key and scheduler secret are configured consistently. */

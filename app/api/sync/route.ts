@@ -5,6 +5,7 @@ import { isSyncRunning } from "@/lib/data/sync-lock";
 import { verifySyncToken } from "@/lib/sync-token";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 export const maxDuration = 300;
 
 function isAuthorized(request: Request): boolean {
@@ -22,9 +23,12 @@ function isAuthorized(request: Request): boolean {
   );
 }
 
-export async function POST(request: Request) {
+async function runSync(request: Request, trigger: "cron" | "manual") {
   if (!isAuthorized(request)) {
-    return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(
+      { ok: false, error: "Unauthorized" },
+      { status: 401, headers: { "Cache-Control": "no-store" } },
+    );
   }
 
   try {
@@ -43,6 +47,7 @@ export async function POST(request: Request) {
     return NextResponse.json(
       {
         ok: true,
+        trigger,
         generatedAt: result.generatedAt,
         durationMs: result.durationMs,
         status: result.status,
@@ -50,6 +55,8 @@ export async function POST(request: Request) {
         newObjects: result.newObjects,
         updatedElements: result.updatedElements,
         failedGroups: result.failedGroups,
+        degradedGroups: result.degradedGroups,
+        completeness: result.completeness,
         providers: result.providers,
       },
       { headers: { "Cache-Control": "no-store" } },
@@ -72,4 +79,14 @@ export async function POST(request: Request) {
       { status: 502, headers: { "Cache-Control": "no-store" } },
     );
   }
+}
+
+/** Vercel Cron invokes cron paths with GET; the bearer secret is checked identically. */
+export async function GET(request: Request) {
+  return runSync(request, "cron");
+}
+
+/** Manual and short-lived-token synchronization. */
+export async function POST(request: Request) {
+  return runSync(request, "manual");
 }

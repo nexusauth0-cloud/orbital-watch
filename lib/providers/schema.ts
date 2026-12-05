@@ -22,22 +22,34 @@ export const gpRecordSchema = z.object({
 
 export type GpRecord = z.infer<typeof gpRecordSchema>;
 
-export function parseGpResponse(body: unknown): { records: GpRecord[]; rejected: number } {
+export interface GpPayload {
+  records: GpRecord[];
+  rejected: number;
+  duplicates: number;
+  total: number;
+}
+
+export function parseGpResponse(body: unknown): GpPayload {
   if (!Array.isArray(body)) {
     throw new Error("CelesTrak GP response was not an array");
   }
   const records: GpRecord[] = [];
+  const seen = new Set<number>();
   let rejected = 0;
+  let duplicates = 0;
   for (const item of body) {
     const parsed = gpRecordSchema.safeParse(item);
-    if (!parsed.success || !Number.isFinite(Date.parse(parsed.data.EPOCH))) {
+    if (!parsed.success) {
       rejected++;
       continue;
     }
+    if (seen.has(parsed.data.NORAD_CAT_ID)) {
+      duplicates++;
+      rejected++;
+      continue;
+    }
+    seen.add(parsed.data.NORAD_CAT_ID);
     records.push(parsed.data);
   }
-  if (records.length === 0) {
-    throw new Error("CelesTrak GP response contained no valid records");
-  }
-  return { records, rejected };
+  return { records, rejected, duplicates, total: body.length };
 }

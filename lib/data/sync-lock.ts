@@ -25,6 +25,10 @@ export async function withSyncLock<T>(task: () => Promise<T>): Promise<T> {
   } finally {
     try {
       await getSyncLockRepository().release(SYNC_LOCK_NAME, token);
+    } catch {
+      // Lease cleanup already falls back to a direct connection. Never let a
+      // cleanup failure mask the synchronization result; TTL expiry recovers
+      // if even that path is unavailable.
     } finally {
       localInFlight = false;
     }

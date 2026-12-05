@@ -19,7 +19,7 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: `pnpm dev --port ${port}`,
+    command: `PG_SCHEMA=${schema} ORBITAL_WATCH_TEST_DB_FAILURE=0 pnpm dev --port ${port}`,
     url: `http://localhost:${port}`,
     reuseExistingServer: false,
     timeout: 120_000,

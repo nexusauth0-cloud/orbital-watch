@@ -5,11 +5,9 @@ import { readServerEnv } from "@/lib/env";
 
 interface PoolState {
   pool: Pool;
-  searchPath: string;
 }
 
 let poolPromise: Promise<PoolState> | null = null;
-const preparedClients = new WeakSet<PoolClient>();
 
 /** Lazily created, bounded pool. Serverless instances share the Neon pooler. */
 export function getPool(): Promise<PoolState> {
@@ -24,17 +22,19 @@ export function getPool(): Promise<PoolState> {
       const config = await connectionConfig(env.DATABASE_URL, "orbital-watch");
       const pool = new Pool({
         ...config,
-        max: 3,
+        max: 10,
         min: 0,
-        idleTimeoutMillis: 10_000,
-        connectionTimeoutMillis: 5_000,
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: 15_000,
+        query_timeout: 30_000,
+        statement_timeout: 30_000,
         allowExitOnIdle: true,
       });
       // Prevent an unhandled pool error from crashing a serverless invocation.
       pool.on("error", () => {
         // Swallowed intentionally: individual queries surface their own errors.
       });
-      return { pool, searchPath: `${env.PG_SCHEMA},public` };
+      return { pool };
     })().catch((error) => {
       poolPromise = null;
       throw error;
@@ -45,13 +45,14 @@ export function getPool(): Promise<PoolState> {
 
 async function acquire(): Promise<{ client: PoolClient; release: () => void }> {
   const state = await getPool();
+  // Resolve the schema at call time. Dev servers can compile separate route
+  // chunks with different cached environments; caching a search path on the
+  // pool would let one route silently read another environment's tables.
+  const searchPath = `${readServerEnv().PG_SCHEMA},public`;
   const client = await state.pool.connect();
   try {
-    if (!preparedClients.has(client)) {
-      // Neon's pooler ignores startup `options`; set the search path in-session.
-      await client.query("SELECT set_config('search_path', $1, false)", [state.searchPath]);
-      preparedClients.add(client);
-    }
+    // Neon's pooler ignores startup `options`; set the search path in-session.
+    await client.query("SELECT set_config('search_path', $1, false)", [searchPath]);
     return { client, release: () => client.release() };
   } catch (error) {
     client.release(error instanceof Error ? error : undefined);
@@ -66,8 +67,18 @@ function assertTestFailure(): void {
   }
 }
 
-function databaseError(error: unknown): DatabaseUnavailableError {
+function databaseError(error: unknown, statement?: string): DatabaseUnavailableError {
   if (error instanceof DatabaseUnavailableError) return error;
+  // Log only error metadata and the statement shape. Connection strings,
+  // parameters, and row values are deliberately excluded so operational logs
+  // cannot leak secrets or catalogue data.
+  const cause = error as { code?: unknown; message?: unknown; name?: unknown };
+  console.error("[orbital-watch] database error", {
+    name: typeof cause.name === "string" ? cause.name.slice(0, 80) : undefined,
+    code: typeof cause.code === "string" ? cause.code.slice(0, 40) : undefined,
+    message: typeof cause.message === "string" ? cause.message.slice(0, 200) : undefined,
+    statement: statement?.replace(/\s+/g, " ").trim().slice(0, 160),
+  });
   const wrapped = new DatabaseUnavailableError();
   wrapped.cause = error;
   return wrapped;
@@ -83,7 +94,7 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
     connection = await acquire();
     return await connection.client.query<T>(text, params as unknown[]);
   } catch (error) {
-    throw databaseError(error);
+    throw databaseError(error, text);
   } finally {
     connection?.release();
   }

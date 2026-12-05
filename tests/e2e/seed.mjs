@@ -16,8 +16,11 @@ const client = new Client({ ...config, options: `-c search_path=${schema},public
 
 const EARTH_RADIUS_KM = 6378.137;
 const MU = 398600.4418;
-const fetchedAt = "2026-11-29T03:00:00.000Z";
-const epoch = "2026-11-28T21:05:16.896Z";
+// Keep the fixture snapshot fresh so health/staleness assertions do not start
+// failing as wall-clock time moves past the fixed element epoch.
+const fetchedAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+const previousFetchedAt = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+const epoch = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
 
 function derive(elements) {
   const meanMotionRad = elements.meanMotion * (2 * Math.PI) / 86400;
@@ -90,6 +93,29 @@ const objects = [
 
 const byType = { PAYLOAD: 2, DEBRIS: 1, UNKNOWN: 1 };
 
+const latestCompleteness = {
+  groupsExpected: 15,
+  groupsAttempted: 2,
+  groupsSuccessful: 2,
+  groupsFailed: 0,
+  groupsStale: 0,
+  groupsIncomplete: 0,
+  groupsNotVerified: 0,
+  groupsCovered: 1,
+  recordsDownloaded: 8,
+  recordsCached: 0,
+  recordsValidated: 8,
+  recordsInvalid: 0,
+  recordsDuplicate: 0,
+  recordsInserted: 1,
+  recordsUpdated: 1,
+  recordsUnchanged: 2,
+  recordsOlderSkipped: 0,
+  recordsRemoved: 0,
+  recordsRemovalSkipped: 0,
+  finalCatalogueSize: 4,
+};
+
 try {
   await client.connect();
   await client.query("BEGIN");
@@ -97,21 +123,28 @@ try {
     "TRUNCATE catalogue_changes, provider_runs, catalogue_state, orbital_objects, sync_runs, provider_cache, sync_locks RESTART IDENTITY CASCADE",
   );
 
-  async function insertRun(generatedAt, objectCount) {
+  async function insertRun(generatedAt, objectCount, completeness = null) {
     const result = await client.query(
       `INSERT INTO sync_runs (
          started_at, generated_at, status, duration_ms, object_count,
          published_catalogue_count, new_objects, updated_elements,
-         failed_groups, by_type
-       ) VALUES ($1, $2, 'ok', 1200, $3, 4, $4, 0, '[]'::jsonb, $5::jsonb)
+         failed_groups, degraded_groups, completeness, by_type
+       ) VALUES ($1, $2, 'ok', 1200, $3, 4, $4, 0, '[]'::jsonb, '[]'::jsonb, $6::jsonb, $5::jsonb)
        RETURNING id`,
-      [generatedAt, generatedAt, objectCount, objectCount, JSON.stringify(byType)],
+      [
+        generatedAt,
+        generatedAt,
+        objectCount,
+        objectCount,
+        JSON.stringify(byType),
+        completeness ? JSON.stringify(completeness) : null,
+      ],
     );
     return Number(result.rows[0].id);
   }
 
-  await insertRun("2026-11-28T03:00:00.000Z", 3);
-  const latestRunId = await insertRun(fetchedAt, 4);
+  await insertRun(previousFetchedAt, 3);
+  const latestRunId = await insertRun(fetchedAt, 4, latestCompleteness);
 
   const columns = [
     "norad_id", "name", "name_key", "international_designator", "object_type",
@@ -141,10 +174,16 @@ try {
   );
 
   await client.query(
-    `INSERT INTO provider_runs (sync_run_id, name, status, records, fetched_at, provider_epoch, error, cached)
+    `INSERT INTO provider_runs (
+       sync_run_id, name, status, records, fetched_at, provider_epoch, error, cached,
+       failure_kind, http_status, downloaded, validated, rejected, duplicates,
+       expected, cache_age_ms, note
+     )
      VALUES
-       ($1, 'CelesTrak SATCAT', 'ok', 4, $2, NULL, NULL, false),
-       ($1, 'CelesTrak GP · active', 'ok', 4, $2, $3, NULL, false)`,
+       ($1, 'CelesTrak SATCAT', 'ok', 4, $2, NULL, NULL, false, 'none', 200, 4, 4, 0, 0, NULL, NULL, NULL),
+       ($1, 'CelesTrak GP · active', 'ok', 4, $2, $3, NULL, false, 'none', 200, 4, 4, 0, 0, 4, 0, NULL),
+       ($1, 'CelesTrak GP · stations', 'not-verified', 0, $2, NULL, NULL, true, 'covered', NULL, 0, 0, 0, 0, NULL, NULL,
+        'Covered by CelesTrak GP · active; not downloaded to avoid a redundant CelesTrak request.')`,
     [latestRunId, fetchedAt, epoch],
   );
 

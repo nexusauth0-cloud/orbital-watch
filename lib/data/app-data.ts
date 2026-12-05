@@ -5,6 +5,7 @@ import type {
   CatalogAnalytics,
   HistoryPoint,
   ObjectSummary,
+  SyncRunSummary,
 } from "@/lib/data/repositories/types";
 import type { CatalogChange, CatalogStats, OrbitalObject, ProviderRun } from "@/lib/types";
 
@@ -117,18 +118,30 @@ export async function loadTrackerData(
 }
 
 export async function loadSettingsData(): Promise<
-  DataLoad<{ providers: ProviderRun[]; stats: CatalogStats; syncedAt: string | null }>
+  DataLoad<{
+    providers: ProviderRun[];
+    stats: CatalogStats;
+    syncedAt: string | null;
+    syncRuns: SyncRunSummary[];
+  }>
 > {
   try {
     const repository = getCatalogueRepository();
-    const [providers, stats, state] = await Promise.all([
+    const [providers, stats, state, syncRuns] = await Promise.all([
       repository.getProviderRuns(),
       repository.getStats(),
       repository.getCurrentState(),
+      repository.getSyncRuns(8),
     ]);
-    return { data: { providers, stats, syncedAt: state?.generatedAt ?? null }, error: null };
+    return {
+      data: { providers, stats, syncedAt: state?.generatedAt ?? null, syncRuns },
+      error: null,
+    };
   } catch {
-    return { data: { providers: [], stats: emptyStats(), syncedAt: null }, error: failure() };
+    return {
+      data: { providers: [], stats: emptyStats(), syncedAt: null, syncRuns: [] },
+      error: failure(),
+    };
   }
 }
 
